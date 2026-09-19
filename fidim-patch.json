@@ -1,0 +1,14 @@
+{
+  "name": "dgpatch5",
+  "base_commit": "e613ef2c8",
+  "features": [
+    "dg-pkv-f16",
+    "dg-swa-ring",
+    "dg-fa-pad",
+    "dg-fa-turn-sizing",
+    "dg-step-fail-err",
+    "dg-frame-special",
+    "dg-prefill-reuse",
+    "dg-sc-splitk"
+  ]
+}
