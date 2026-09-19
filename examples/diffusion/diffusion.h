@@ -75,6 +75,9 @@ struct diffusion_eb_params {
     int32_t max_length           = 0;      // n_input + canvas_length
     bool    kv_cache             = false;  // prefix-KV-cache the prompt (PREFILL once, decode canvas-only
                                            // per step) instead of re-decoding [prompt|canvas] every step
+    int32_t n_cached             = 0;      // kv_cache: leading input tokens whose K/V the store already holds from
+                                           // an earlier call on this context (same tokens, store not reallocated
+                                           // since: llama_diffusion_pkv_generation); PREFILL starts after them
     bool    gpu_sampling         = false;  // device-resident self-conditioning: keep the prev step's canvas
                                            // logits on-device for SC instead of a per-step 268 MB host upload
                                            // (exact; the SC math/values are unchanged)

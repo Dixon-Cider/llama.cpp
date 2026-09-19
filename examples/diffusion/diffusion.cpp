@@ -498,7 +498,13 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
         // attending causally over the prefix. Keeps n_tokens <= n_ubatch, so the buffer tracks the chunk, not the prompt.
         const int32_t U = std::max(1, (int32_t) llama_n_ubatch(ctx));
         bool prefill_ok = true;
-        for (int32_t s = 0; s < n_input && prefill_ok; s += U) {
+        // Positions the store already holds (the previous block's prompt) are causal K/V that later tokens
+        // cannot change: extend from there instead of recomputing the whole prompt every block.
+        const int32_t s0 = std::clamp(params.n_cached, 0, n_input);
+        if (s0 > 0) {
+            LOG_INF("%s: PREFILL reuses %d cached prompt tokens, computes %d\n", __func__, s0, n_input - s0);
+        }
+        for (int32_t s = s0; s < n_input && prefill_ok; s += U) {
             const int32_t u = std::min(U, n_input - s);
             llama_diffusion_set_phase(model, /*PKV_PREFILL=*/1, n_input, /*off=*/s);
             batch.n_tokens = u;
@@ -525,6 +531,7 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
     float   prev_temp_inv = 1.0f;
     int     held          = 0;
     bool    finished      = false;
+    bool    step_failed   = false;   // a denoise step's decode failed: the canvas is not a result
     bool    device_sample_ok = gpu_sample_reduce;   // latched off if a backend (e.g. Metal) can't device-sample
 
     for (int32_t cur_step = S; cur_step >= 1 && !finished; --cur_step) {
@@ -560,6 +567,7 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
 
         if (llama_decode(ctx, batch) != 0) {
             LOG_ERR("%s: failed to decode at step %d\n", __func__, step_idx);
+            step_failed = true;
             break;
         }
 
@@ -679,5 +687,8 @@ void diffusion_generate_entropy_bound(llama_context *             ctx,
         llama_diffusion_set_device_sc(model, false);             // restore host SC path for later turns
     }
     llama_batch_free(batch);
-    n_generated = params.max_length;
+    // A failed step leaves output_tokens partly denoised, or holding an earlier request's canvas; report
+    // nothing generated so callers see a failure instead of committing it (e.g. the compute buffer can't
+    // grow for a long prompt).
+    n_generated = step_failed ? 0 : params.max_length;
 }

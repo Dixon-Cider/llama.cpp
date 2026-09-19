@@ -631,11 +631,27 @@ extern "C" {
                        int32_t   P,
                        int32_t   off);
 
-    // DiffusionGemma prompt-KV store bytes per prompt token (0 for other models). Pass use_f16 = whether
-    // flash attention is enabled (the store is F16 under FA, F32 otherwise). Sizes context against the store.
+    // DiffusionGemma prompt-KV store bytes per prompt token if every layer kept every position (0 for other
+    // models). An upper bound: the store is F16 and its sliding layers keep a fixed ring.
     LLAMA_API size_t llama_diffusion_pkv_bytes_per_token(
             const struct llama_model * model,
                               bool      use_f16);
+
+    // DiffusionGemma prompt-KV store: how many prompt positions it holds without being reallocated (0 = not
+    // allocated), and a counter that changes whenever it is (re)allocated, which drops its contents. A caller
+    // that prefilled tokens [0, n) can PREFILL a longer prompt with the same first n tokens from position n
+    // on, while the counter is unchanged and the capacity covers the new length (diffusion_eb_params.n_cached).
+    LLAMA_API int64_t  llama_diffusion_pkv_capacity(const struct llama_model * model);
+    LLAMA_API uint64_t llama_diffusion_pkv_generation(const struct llama_model * model);
+
+    // DiffusionGemma: approximate device bytes a turn of up to n_ctx tokens needs beyond the weights and the
+    // compute buffer reserved at context creation, with flash attention on (store, DECODE working copies of
+    // the widest layer's K,V, self-conditioning logits). 0 for other models. Sizes context under FA, where
+    // there is no N^2 score tensor and the creation-time reserve does not grow with n_ctx.
+    LLAMA_API size_t llama_diffusion_fa_turn_bytes(
+            const struct llama_model * model,
+                           int64_t      n_ctx,
+                           int64_t      n_ubatch);
 
     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);

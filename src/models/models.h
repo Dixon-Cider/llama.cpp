@@ -919,13 +919,19 @@ struct llama_model_diffusion_gemma : public llama_model_base {
     //   PKV_PREFILL : forward a chunk of the prompt; write its per-layer K,V into the store at pkv_prefill_off.
     //   PKV_DECODE  : forward the canvas only; read the cached prompt K,V.
     // Store is device-resident (in pkv_buf/pkv_ctx), allocated lazily from the PREFILL graph; element type
-    // follows flash-attn (F16 under FA - precision-neutral since FA casts K,V to F16 anyway - else F32).
+    // F16 (precision-neutral: measured at the float noise floor, finer than the reference's bf16 KV).
     enum pkv_phase_t { PKV_UNIFIED = 0, PKV_PREFILL = 1, PKV_DECODE = 2 };
     mutable pkv_phase_t pkv_phase = PKV_UNIFIED;
     mutable int64_t     pkv_P     = 0;   // prompt length of the current block
     mutable int64_t     pkv_prefill_off = 0;   // PREFILL: global start position of the current prompt chunk
     mutable int64_t     pkv_cap   = 0;   // allocated capacity (max P) of the store
-    mutable std::vector<ggml_tensor *> pkv_k;   // per layer [n_embd_head_k(il), n_head_kv(il), pkv_cap]
+    mutable uint64_t    pkv_generation = 0;   // bumped on every (re)allocation: its contents are gone
+    // Sliding-window layers need only the last (n_swa-1) prompt positions (for a later prefill chunk or the
+    // canvas) plus the chunk being written, so they keep a ring of min(P, n_swa-1 + n_ubatch) rows, position p
+    // at row p mod rows; full-attention layers keep every position. 0 = sliding layers store every position.
+    mutable int64_t     pkv_ring  = 0;
+    mutable std::vector<ggml_tensor *> pkv_k;   // per layer [n_embd_head_k(il), n_head_kv(il), rows]: rows =
+                                                // pkv_cap, or min(pkv_cap, pkv_ring) on a sliding layer with a ring
     mutable std::vector<ggml_tensor *> pkv_v;
     mutable ggml_context        * pkv_ctx = nullptr;
     mutable ggml_backend_buffer_t pkv_buf = nullptr;

@@ -22,7 +22,11 @@
 // Startup line: "READY <n_vocab> <MAXTOK>" (MAXTOK is the resolved per-turn context budget; see auto-size).
 //
 // Usage: llama-diffusion-gemma-visual-server <model.gguf>
-//   env: NGL (gpu layers), MAXTOK (0/unset = auto-size the largest context that fits VRAM, else RAM), FA
+//   env: NGL (gpu layers), MAXTOK (0/unset = auto-size the largest context that fits VRAM, else RAM),
+//        FA=1 (flash attention, single GPU only: no N^2 score tensor, so auto-size reaches the 65536 ceiling)
+//        DG_FRAME_SPECIAL=1 (F frames read like a commit: special tokens kept, so the <|channel> markers
+//        show where the thinking ends, and cut at the first end-of-generation token)
+//        DG_PREFILL_REUSE=0 (re-PREFILL the whole prompt every block, as before; default reuses the store)
 //   diagnostics: DG_FREE_VRAM_MB / DG_FREE_RAM_MB override the probe's memory budgets (testing only)
 
 #include "llama.h"
@@ -62,6 +66,7 @@ struct vis_cb_data {
     int64_t              viz_us  = 0;     // host time spent emitting frames (detok + json + flush), excluded from decode
     FILE *               out     = nullptr;
     const llama_vocab *  vocab   = nullptr;
+    bool                 special = false; // DG_FRAME_SPECIAL: frames keep special tokens and stop at the first EOG
 };
 
 // Stream the current argmax canvas (tokens[n_input .. n_tokens)) as one "F" record per denoising step,
@@ -77,7 +82,13 @@ static bool vis_step_callback(int32_t step, int32_t total_steps, const llama_tok
     // the visualization cost (this is exactly why the visualization-inclusive tok/s looks ~10x slow).
     const int64_t t0 = ggml_time_us();
     std::vector<llama_token> canvas(tokens + d->n_input, tokens + n_tokens);
-    const std::string text = common_detokenize(d->vocab, canvas, /*special*/ false);
+    if (d->special) {
+        // What the block would commit if it stopped here: past the first EOG the canvas is padding.
+        for (size_t i = 0; i < canvas.size(); i++) {
+            if (llama_vocab_is_eog(d->vocab, canvas[i])) { canvas.resize(i); break; }
+        }
+    }
+    const std::string text = common_detokenize(d->vocab, canvas, /*special*/ d->special);
     fprintf(d->out, "F %d %d %d %s\n", d->block, step, total_steps, common_json::make(text).dump().c_str());
     fflush(d->out);
     d->viz_us += ggml_time_us() - t0;
@@ -85,7 +96,7 @@ static bool vis_step_callback(int32_t step, int32_t total_steps, const llama_tok
 }
 
 // Trim a denoised canvas like the CLI: cut at the first end-of-generation token, else at the onset of a
-// repetition loop (a token recurring at stride 1-2 for >= 6 steps).
+// repetition loop (a 1- or 2-token pattern repeating >= 6 times in a row).
 static size_t trim_canvas(const llama_vocab * vocab, const llama_token * canvas, size_t n) {
     size_t cut = n;
     for (size_t i = 0; i < n; i++) {
@@ -94,8 +105,13 @@ static size_t trim_canvas(const llama_vocab * vocab, const llama_token * canvas,
     for (size_t i = 0; i + 1 < cut; i++) {
         bool loop = false;
         for (size_t stride = 1; stride <= 2 && !loop; stride++) {
+            // The whole period must repeat. Comparing only every other token read a list such as
+            // "a, b, c, d, e, f, g" (word, comma, word, ...) as a loop and cut the reply at its first comma.
             size_t reps = 0;
-            for (size_t j = i; j + stride < n && canvas[j] == canvas[j + stride]; j += stride) { reps++; }
+            for (size_t j = i; j + 2 * stride <= n && std::equal(canvas + j, canvas + j + stride, canvas + j + stride);
+                 j += stride) {
+                reps++;
+            }
             loop = reps >= 6;
         }
         if (loop) { cut = i; break; }
@@ -158,15 +174,26 @@ int main(int argc, char ** argv) {
     }
     const bool one_gpu = (gpu_devs <= 1);
 
-    const bool fa_on  = getenv("FA") && atoi(getenv("FA"));
+    // Flash attention needs the prompt-KV path, which pads keys to the FA kernel's stride. The multi-device
+    // UNIFIED path does not pad, so FA there would put the full-attention layers on the CPU.
+    const bool frame_special = getenv("DG_FRAME_SPECIAL") && atoi(getenv("DG_FRAME_SPECIAL"));
+    const bool prefill_reuse = !(getenv("DG_PREFILL_REUSE") && atoi(getenv("DG_PREFILL_REUSE")) == 0);
+    const bool fa_req = getenv("FA") && atoi(getenv("FA"));
+    const bool fa_on  = fa_req && one_gpu;
+    if (fa_req && !fa_on) {
+        fprintf(stderr, "FA=1 ignored: flash attention needs a single visible GPU (prompt-KV path)\n");
+    }
     const int  n_head = std::max(1, (int) llama_model_n_head(model));
     auto make_cparams = [&](int n) {
         llama_context_params c = llama_context_default_params();
         c.n_ctx   = (uint32_t) n;
         c.n_batch = (uint32_t) n;
-        // chunked causal prefill: keep n_head*chunk*n_kv under 2^31 (CUDA softcap is 32-bit indexed)
-        const int chunk = (int) std::clamp<int64_t>((int64_t(1) << 30) / (int64_t(n_head) * n), 256, 2048);
+        // chunked causal prefill: keep n_head*chunk*n_kv under 2^31 (CUDA softcap is 32-bit indexed). FA has no
+        // score tensor, so it takes the full 2048 chunk, whole multiples of its 256-key stride.
+        const int chunk = fa_on ? 2048
+                                : (int) std::clamp<int64_t>((int64_t(1) << 30) / (int64_t(n_head) * n), 256, 2048);
         c.n_ubatch = (uint32_t) std::min(n, chunk);
+        if (fa_on && c.n_ubatch > 256) c.n_ubatch -= c.n_ubatch % 256;
         c.n_outputs_max = (uint32_t) canvas_length;   // only the canvas rows need logits
         c.no_perf = true;
         c.flash_attn_type = fa_on ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -179,7 +206,18 @@ int main(int argc, char ** argv) {
     // layers landed. llama_init_from_model returns null on OOM (graph_reserve throws), so probing is safe.
     const int n_ctx_train = (int) llama_model_n_ctx_train(model);
     const int floor_ctx   = std::max((int) canvas_length * 4, 2048);
+    // 65536 also bounds FA's padded key count: the pad kernel launches one grid row per key along z, and HIP
+    // allows at most 65536 there (CUDA 65535).
     const int auto_ceil   = n_ctx_train > 0 ? std::min(n_ctx_train, 65536) : 65536;
+    // Bytes a turn of N tokens needs beyond the creation-time reserve, for the gates below. FA off: the fp32
+    // [n_head, N, N] score tensor. FA on: no scores, and the reserve doesn't grow with N, so the
+    // store and DECODE working copies it can't see (llama_diffusion_fa_turn_bytes).
+    auto turn_bytes = [&](int N) -> double {
+        if (fa_on) {
+            return (double) llama_diffusion_fa_turn_bytes(model, N, make_cparams(N).n_ubatch);
+        }
+        return (double) n_head * (double) N * (double) N * 4.0;
+    };
     const int cands[] = {65536, 49152, 40960, 32768, 24576, 20480, 16384, 12288, 8192, 6144, 4096, 2048};
 
     // VRAM budget (where NGL asks the model to live) and RAM budget (where it spills if it overflows VRAM).
@@ -206,10 +244,8 @@ int main(int argc, char ** argv) {
             if (raw > ceil_ctx) continue;
             int N = (int) ((raw / canvas_length) * canvas_length);   // whole canvases only
             if (N < floor_ctx) break;
-            if (budget) {   // an fp32 [n_head, N, N] scores buffer is unavoidable (FA off): skip if it can't fit
-                const double min_scores = (double) n_head * (double) N * (double) N * 4.0;
-                if (min_scores > (double) budget * 0.9) continue;
-            }
+            // skip sizes whose turn can't fit: the creation-time allocation below doesn't include it
+            if (budget && turn_bytes(N) > (double) budget * 0.9) continue;
             llama_context * c = llama_init_from_model(model, make_cparams(N));
             if (!c) continue;
             if (gpu_headroom && gpu_dev) {
@@ -226,10 +262,13 @@ int main(int argc, char ** argv) {
     llama_context * ctx = nullptr;
     const char * reason = "auto";
 
-    if (MAXTOK_ENV > 0) {   // explicit budget: honour exactly if it fits, else degrade through the probe
-        const double sc = (double) n_head * (double) MAXTOK_ENV * (double) MAXTOK_ENV * 4.0;
+    if (MAXTOK_ENV > 0 && fa_on && MAXTOK_ENV > auto_ceil) {
+        // the auto-size probe below then tries the largest candidate <= auto_ceil
+        fprintf(stderr, "MAXTOK=%d is above the FA ceiling %d (training context / pad-kernel grid limit)\n",
+                MAXTOK_ENV, auto_ceil);
+    } else if (MAXTOK_ENV > 0) {   // explicit budget: honour exactly if it fits, else degrade through the probe
         const size_t budget = std::max(v_free, ram_budget);
-        if (!budget || sc <= (double) budget * 0.9) {
+        if (!budget || turn_bytes(MAXTOK_ENV) <= (double) budget * 0.9) {
             ctx = llama_init_from_model(model, make_cparams(MAXTOK_ENV));
             if (ctx) { MAXTOK = MAXTOK_ENV; reason = "requested"; }
         }
@@ -325,6 +364,10 @@ int main(int argc, char ** argv) {
         int total_steps   = 0;
         int64_t total_viz_us = 0;                     // cumulative host visualization time (frames + commits)
 
+        // What the prompt-KV store holds after the previous block: its prompt, as long as nothing reallocated
+        // the store since. Each block then PREFILLs only the canvas just committed.
+        int32_t  cached     = 0;
+        uint64_t cached_gen = 0;
         for (int b = 0; b < std::max(1, n_blocks); b++) {
             const int32_t prefix_len = (int32_t) prefix.size();
             const int32_t max_length = prefix_len + (int32_t) canvas_length;
@@ -338,12 +381,18 @@ int main(int argc, char ** argv) {
             eb.max_length              = max_length;
             eb.seed                    = seed + b;   // distinct per block, deterministic from the request seed
             eb.visual_mode             = true;
-            vis_cb_data cb{ b, prefix_len, 0, 0, stdout, vocab };
+            vis_cb_data cb{ b, prefix_len, 0, 0, stdout, vocab, frame_special };
             eb.step_callback           = vis_step_callback;
             eb.step_callback_user_data = &cb;
 
+            eb.n_cached = (prefill_reuse && eb.kv_cache && b > 0 && cached <= prefix_len &&
+                           llama_diffusion_pkv_generation(model) == cached_gen &&
+                           llama_diffusion_pkv_capacity(model) >= max_length) ? cached : 0;
+
             int32_t n_generated = 0;
             diffusion_generate_entropy_bound(ctx, prefix.data(), output_tokens.data(), prefix_len, eb, n_generated);
+            cached     = prefix_len;
+            cached_gen = llama_diffusion_pkv_generation(model);
             if (n_generated <= prefix_len) { if (b == 0) printf("ERR gen\n"); break; }
 
             blocks_run++;

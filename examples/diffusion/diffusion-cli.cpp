@@ -247,7 +247,9 @@ int main(int argc, char ** argv) {
     const bool visual_mode = params.diffusion.visual_mode;
 
     // reused across turns; canvas models fill only n_input + canvas_length of it
-    std::vector<llama_token> output_tokens(params.n_ubatch);
+    // With the prefix KV cache the prompt is prefilled in n_ubatch chunks, so [prompt | canvas] can exceed
+    // n_ubatch: size for n_ctx.
+    std::vector<llama_token> output_tokens(std::max(params.n_ubatch, params.n_ctx));
 
     struct diffusion_params diff_params;
 
@@ -382,7 +384,7 @@ int main(int argc, char ** argv) {
     }
 
     // Trim a denoised canvas: cut at the first end-of-generation token, or (checkpoints often emit no stop
-    // token) at the onset of a repetition loop (a token recurring at stride 1-2 for >= 6 steps).
+    // token) at the onset of a repetition loop (a 1- or 2-token pattern repeating >= 6 times in a row).
     auto trim_canvas = [&](const llama_token * canvas, size_t n) -> size_t {
         size_t cut = n;
         for (size_t i = 0; i < n; i++) {
@@ -394,8 +396,11 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i + 1 < cut; i++) {
             bool loop = false;
             for (size_t stride = 1; stride <= 2 && !loop; stride++) {
+                // The whole period must repeat: comparing only every other token read a list such as
+                // "a, b, c, d, e, f, g" (word, comma, word, ...) as a loop and cut it at its first comma.
                 size_t reps = 0;
-                for (size_t j = i; j + stride < n && canvas[j] == canvas[j + stride]; j += stride) {
+                for (size_t j = i; j + 2 * stride <= n && std::equal(canvas + j, canvas + j + stride, canvas + j + stride);
+                     j += stride) {
                     reps++;
                 }
                 loop = reps >= 6;
@@ -435,7 +440,11 @@ int main(int argc, char ** argv) {
                 std::vector<llama_token>(output_tokens.begin() + n_input, output_tokens.begin() + n_generated), false);
         }
 
-        const int32_t max_ub   = std::min((int32_t) params.n_ubatch, (int32_t) llama_n_ctx(ctx));
+        // With the prefix KV cache the prompt is prefilled in n_ubatch chunks and only the canvas is decoded,
+        // so [prompt | canvas] need only fit n_ctx, as in the visual server.
+        const int32_t max_ub   = (use_eb && eb_params.kv_cache)
+                                     ? (int32_t) llama_n_ctx(ctx)
+                                     : std::min((int32_t) params.n_ubatch, (int32_t) llama_n_ctx(ctx));
         const int     n_blocks = std::max(1, params.diffusion.blocks);
         std::vector<llama_token> response;
 
